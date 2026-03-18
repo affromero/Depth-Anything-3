@@ -408,6 +408,7 @@ class DA3_Streaming:
         range_2=None,
         is_loop=False,
         infer_gs=False,
+        prior_intrinsics=None,
     ):
         start_idx, end_idx = range_1
         chunk_image_paths = self.img_list[start_idx:end_idx]
@@ -430,6 +431,7 @@ class DA3_Streaming:
 
                 predictions = self.model.inference(
                     images,
+                    intrinsics=prior_intrinsics,
                     ref_view_strategy=ref_view_strategy,
                     infer_gs=infer_gs and not is_loop,
                 )
@@ -724,7 +726,7 @@ class DA3_Streaming:
         plt.savefig(save_path, dpi=300, bbox_inches="tight")
         plt.close()
 
-    def process_long_sequence(self, infer_gs=False):
+    def process_long_sequence(self, infer_gs=False, prior_intrinsics=None):
         if self.overlap >= self.chunk_size:
             raise ValueError(
                 f"[SETTING ERROR] Overlap ({self.overlap}) \
@@ -743,10 +745,16 @@ class DA3_Streaming:
         pre_predictions = None
         for chunk_idx in range(len(self.chunk_indices)):
             print(f"[Progress]: {chunk_idx}/{len(self.chunk_indices)}")
+            # Slice intrinsics for this chunk if provided
+            chunk_intrinsics = None
+            if prior_intrinsics is not None:
+                start_idx, end_idx = self.chunk_indices[chunk_idx]
+                chunk_intrinsics = prior_intrinsics[start_idx:end_idx]
             cur_predictions = self.process_single_chunk(
                 self.chunk_indices[chunk_idx],
                 chunk_idx=chunk_idx,
                 infer_gs=infer_gs,
+                prior_intrinsics=chunk_intrinsics,
             )
             torch.cuda.empty_cache()
 
