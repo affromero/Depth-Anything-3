@@ -22,10 +22,14 @@ import os
 import shutil
 import sys
 from datetime import datetime
+
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from depth_anything_3.api import DepthAnything3
+from depth_anything_3.model.utils.transform import mat_to_quat, quat_to_mat
+from depth_anything_3.utils.sh_helpers import rotate_sh
 from loop_utils.alignment_torch import (
     apply_sim3_direct_torch,
     depth_to_point_cloud_optimized_torch,
@@ -45,14 +49,13 @@ from loop_utils.sim3utils import (
 )
 from safetensors.torch import load_file
 
-from depth_anything_3.api import DepthAnything3
-
 matplotlib.use("Agg")
 
 
-def depth_to_point_cloud_vectorized(depth, intrinsics, extrinsics, device=None):
-    """
-    depth: [N, H, W] numpy array or torch tensor
+def depth_to_point_cloud_vectorized(
+    depth, intrinsics, extrinsics, device=None
+):
+    """depth: [N, H, W] numpy array or torch tensor
     intrinsics: [N, 3, 3] numpy array or torch tensor
     extrinsics: [N, 3, 4] (w2c) numpy array or torch tensor
     Returns: point_cloud_world: [N, H, W, 3] same type as input
@@ -85,13 +88,25 @@ def depth_to_point_cloud_vectorized(depth, intrinsics, extrinsics, device=None):
 
     device = depth_tensor.device
 
-    u = torch.arange(W, device=device).float().view(1, 1, W, 1).expand(N, H, W, 1)
-    v = torch.arange(H, device=device).float().view(1, H, 1, 1).expand(N, H, W, 1)
+    u = (
+        torch.arange(W, device=device)
+        .float()
+        .view(1, 1, W, 1)
+        .expand(N, H, W, 1)
+    )
+    v = (
+        torch.arange(H, device=device)
+        .float()
+        .view(1, H, 1, 1)
+        .expand(N, H, W, 1)
+    )
     ones = torch.ones((N, H, W, 1), device=device)
     pixel_coords = torch.cat([u, v, ones], dim=-1)
 
     intrinsics_inv = torch.inverse(intrinsics_tensor)  # [N, 3, 3]
-    camera_coords = torch.einsum("nij,nhwj->nhwi", intrinsics_inv, pixel_coords)
+    camera_coords = torch.einsum(
+        "nij,nhwj->nhwi", intrinsics_inv, pixel_coords
+    )
     camera_coords = camera_coords * depth_tensor.unsqueeze(-1)
     camera_coords_homo = torch.cat([camera_coords, ones], dim=-1)
 
@@ -109,10 +124,86 @@ def depth_to_point_cloud_vectorized(depth, intrinsics, extrinsics, device=None):
     return point_cloud_world
 
 
+def apply_sim3_to_gaussians(gs_data, s, R, t):
+    """Apply Sim3 transform to Gaussians stored as spatial numpy arrays.
+
+    Transform: p_new = s * R @ p + t
+
+    Args:
+        gs_data: dict with numpy arrays keyed by
+            'means' (N, H, W, 3), 'scales' (N, H, W, 3),
+            'rotations' (N, H, W, 4), 'harmonics' (N, H, W, 3, d_sh),
+            'opacities' (N, H, W, 1).
+        s: Scale factor (float).
+        R: (3, 3) rotation matrix (numpy).
+        t: (3,) translation vector (numpy).
+
+    Returns:
+        Transformed dict with same structure and dtypes.
+
+    """
+    R = R.astype(np.float32)
+    t = t.astype(np.float32)
+    s_f = float(s)
+    N, H, W, _ = gs_data["means"].shape
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # --- means: p' = s * R @ p + t (pure numpy) ---
+    means_flat = gs_data["means"].reshape(-1, 3)
+    new_means = (
+        (s_f * (means_flat @ R.T) + t).reshape(N, H, W, 3).astype(np.float32)
+    )
+
+    # --- scales: s * scales ---
+    new_scales = (s_f * gs_data["scales"]).astype(np.float32)
+
+    # --- rotations: compose R_sim3 with per-Gaussian rotation ---
+    R_t = torch.from_numpy(R).float().to(device)
+    # Process in batches of frames to manage GPU memory
+    batch_frames = max(1, 1_000_000 // (H * W))
+    new_rots_list = []
+    for i in range(0, N, batch_frames):
+        batch = gs_data["rotations"][i : i + batch_frames]
+        rots = torch.from_numpy(batch.reshape(-1, 4)).float().to(device)
+        # Gaussians store XYZW; quat_to_mat expects WXYZ
+        rots_wxyz = torch.cat([rots[:, 3:4], rots[:, 0:3]], dim=-1)
+        rot_mats = quat_to_mat(rots_wxyz)
+        new_rot_mats = R_t @ rot_mats
+        # mat_to_quat returns XYZW
+        new_rots_list.append(mat_to_quat(new_rot_mats).cpu().numpy())
+        del rots, rots_wxyz, rot_mats, new_rot_mats
+    new_rotations = (
+        np.concatenate(new_rots_list, axis=0)
+        .reshape(N, H, W, 4)
+        .astype(np.float32)
+    )
+
+    # --- harmonics: rotate SH coefficients ---
+    # R_sh broadcasts with (N, H, W, 3) batch dims of harmonics
+    R_sh = R_t.unsqueeze(0).unsqueeze(0).unsqueeze(0)
+    new_harmonics_list = []
+    for i in range(0, N, batch_frames):
+        batch = gs_data["harmonics"][i : i + batch_frames]
+        batch_t = torch.from_numpy(batch).float().to(device)
+        new_harmonics_list.append(rotate_sh(batch_t, R_sh).cpu().numpy())
+        del batch_t
+    new_harmonics = np.concatenate(new_harmonics_list, axis=0).astype(
+        np.float32
+    )
+
+    torch.cuda.empty_cache()
+
+    return {
+        "means": new_means,
+        "scales": new_scales,
+        "rotations": new_rotations,
+        "harmonics": new_harmonics,
+        "opacities": gs_data["opacities"],
+    }
+
+
 def remove_duplicates(data_list):
-    """
-    data_list: [(67, (3386, 3406), 48, (2435, 2455)), ...]
-    """
+    """data_list: [(67, (3386, 3406), 48, (2435, 2455)), ...]"""
     seen = {}
     result = []
 
@@ -122,7 +213,7 @@ def remove_duplicates(data_list):
 
         key = (item[0], item[2])
 
-        if key not in seen.keys():
+        if key not in seen:
             seen[key] = True
             result.append(item)
 
@@ -141,22 +232,30 @@ class DA3_Streaming:
         self.seed = 42
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.dtype = (
-            torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+            torch.bfloat16
+            if torch.cuda.get_device_capability()[0] >= 8
+            else torch.float16
         )
 
         self.img_dir = image_dir
         self.img_list = None
         self.output_dir = save_dir
 
-        self.result_unaligned_dir = os.path.join(save_dir, "_tmp_results_unaligned")
-        self.result_aligned_dir = os.path.join(save_dir, "_tmp_results_aligned")
+        self.result_unaligned_dir = os.path.join(
+            save_dir, "_tmp_results_unaligned"
+        )
+        self.result_aligned_dir = os.path.join(
+            save_dir, "_tmp_results_aligned"
+        )
         self.result_loop_dir = os.path.join(save_dir, "_tmp_results_loop")
         self.result_output_dir = os.path.join(save_dir, "results_output")
         self.pcd_dir = os.path.join(save_dir, "pcd")
+        self.gaussians_dir = os.path.join(save_dir, "gaussians")
         os.makedirs(self.result_unaligned_dir, exist_ok=True)
         os.makedirs(self.result_aligned_dir, exist_ok=True)
         os.makedirs(self.result_loop_dir, exist_ok=True)
         os.makedirs(self.pcd_dir, exist_ok=True)
+        os.makedirs(self.gaussians_dir, exist_ok=True)
 
         self.all_camera_poses = []
         self.all_camera_intrinsics = []
@@ -193,7 +292,9 @@ class DA3_Streaming:
         if self.loop_enable:
             loop_info_save_path = os.path.join(save_dir, "loop_closures.txt")
             self.loop_detector = LoopDetector(
-                image_dir=image_dir, output=loop_info_save_path, config=self.config
+                image_dir=image_dir,
+                output=loop_info_save_path,
+                config=self.config,
             )
             self.loop_detector.load_model()
 
@@ -212,11 +313,15 @@ class DA3_Streaming:
         chunk_start, chunk_end = self.chunk_indices[chunk_idx]
 
         if chunk_idx == 0:
-            save_indices = list(range(0, chunk_end - chunk_start - self.overlap_e))
+            save_indices = list(
+                range(chunk_end - chunk_start - self.overlap_e)
+            )
         elif chunk_idx == len(self.chunk_indices) - 1:
             save_indices = list(range(self.overlap_s, chunk_end - chunk_start))
         else:
-            save_indices = list(range(self.overlap_s, chunk_end - chunk_start - self.overlap_e))
+            save_indices = list(
+                range(self.overlap_s, chunk_end - chunk_start - self.overlap_e)
+            )
 
         print("[save_depth_conf_result] save_indices:")
 
@@ -246,11 +351,64 @@ class DA3_Streaming:
                 )
             else:
                 np.savez_compressed(
-                    filepath, image=image, depth=depth, conf=conf, intrinsics=intrinsics
+                    filepath,
+                    image=image,
+                    depth=depth,
+                    conf=conf,
+                    intrinsics=intrinsics,
                 )
-        print("")
+        print()
 
-    def process_single_chunk(self, range_1, chunk_idx=None, range_2=None, is_loop=False):
+    def _save_chunk_gaussians(self, predictions, chunk_idx):
+        """Save Gaussians from a chunk prediction to disk as numpy arrays.
+
+        Reshapes flat (1, N*H*W, dim) tensors into spatial (N, H, W, dim)
+        using the depth shape, then saves as compressed .npz.
+        """
+        gaussians = predictions.gaussians
+        if gaussians is None:
+            return
+
+        n_frames, h, w = predictions.depth.shape
+        means = gaussians.means.detach().cpu().float().numpy()
+        scales = gaussians.scales.detach().cpu().float().numpy()
+        rotations = gaussians.rotations.detach().cpu().float().numpy()
+        harmonics = gaussians.harmonics.detach().cpu().float().numpy()
+        opacities = gaussians.opacities.detach().cpu().float().numpy()
+
+        means = means.reshape(n_frames, h, w, 3)
+        scales = scales.reshape(n_frames, h, w, 3)
+        rotations = rotations.reshape(n_frames, h, w, 4)
+        d_sh = harmonics.shape[-1]
+        harmonics = harmonics.reshape(n_frames, h, w, 3, d_sh)
+        if opacities.ndim == 2:
+            opacities = opacities.reshape(n_frames, h, w, 1)
+        else:
+            opacities = opacities.reshape(n_frames, h, w, -1)
+
+        save_path = os.path.join(
+            self.result_unaligned_dir, f"chunk_{chunk_idx}_gaussians.npz"
+        )
+        np.savez_compressed(
+            save_path,
+            means=means,
+            scales=scales,
+            rotations=rotations,
+            harmonics=harmonics,
+            opacities=opacities,
+        )
+        print(
+            f"Saved chunk {chunk_idx} Gaussians ({n_frames} frames) to {save_path}"
+        )
+
+    def process_single_chunk(
+        self,
+        range_1,
+        chunk_idx=None,
+        range_2=None,
+        is_loop=False,
+        infer_gs=False,
+    ):
         start_idx, end_idx = range_1
         chunk_image_paths = self.img_list[start_idx:end_idx]
         if range_2 is not None:
@@ -270,7 +428,11 @@ class DA3_Streaming:
                 images = chunk_image_paths
                 # images: ['xxx.png', 'xxx.png', ...]
 
-                predictions = self.model.inference(images, ref_view_strategy=ref_view_strategy)
+                predictions = self.model.inference(
+                    images,
+                    ref_view_strategy=ref_view_strategy,
+                    infer_gs=infer_gs and not is_loop,
+                )
 
                 predictions.depth = np.squeeze(predictions.depth)
                 predictions.conf -= 1.0
@@ -285,10 +447,14 @@ class DA3_Streaming:
         # Save predictions to disk instead of keeping in memory
         if is_loop:
             save_dir = self.result_loop_dir
-            filename = f"loop_{range_1[0]}_{range_1[1]}_{range_2[0]}_{range_2[1]}.npy"
+            filename = (
+                f"loop_{range_1[0]}_{range_1[1]}_{range_2[0]}_{range_2[1]}.npy"
+            )
         else:
             if chunk_idx is None:
-                raise ValueError("chunk_idx must be provided when is_loop is False")
+                raise ValueError(
+                    "chunk_idx must be provided when is_loop is False"
+                )
             save_dir = self.result_unaligned_dir
             filename = f"chunk_{chunk_idx}.npy"
 
@@ -300,6 +466,12 @@ class DA3_Streaming:
             chunk_range = self.chunk_indices[chunk_idx]
             self.all_camera_poses.append((chunk_range, extrinsics))
             self.all_camera_intrinsics.append((chunk_range, intrinsics))
+
+        # Save Gaussians separately before np.save (avoids GPU tensor pickling)
+        if predictions.gaussians is not None and not is_loop:
+            self._save_chunk_gaussians(predictions, chunk_idx)
+        predictions.gaussians = None  # Free GPU memory
+        torch.cuda.empty_cache()
 
         np.save(save_path, predictions)
 
@@ -330,17 +502,18 @@ class DA3_Streaming:
         chunk1_depth_conf,
         chunk2_depth_conf,
     ):
-
         conf_threshold = min(np.median(conf1), np.median(conf2)) * 0.1
 
         scale_factor = None
         if self.config["Model"]["align_method"] == "scale+se3":
-            scale_factor_return, quality_score, method_used = precompute_scale_chunks_with_depth(
-                chunk1_depth,
-                chunk1_depth_conf,
-                chunk2_depth,
-                chunk2_depth_conf,
-                method=self.config["Model"]["scale_compute_method"],
+            scale_factor_return, quality_score, method_used = (
+                precompute_scale_chunks_with_depth(
+                    chunk1_depth,
+                    chunk1_depth_conf,
+                    chunk2_depth,
+                    chunk2_depth_conf,
+                    method=self.config["Model"]["scale_compute_method"],
+                )
             )
             print(
                 f"[Depth Scale Precompute] scale: {scale_factor_return}, \
@@ -381,9 +554,13 @@ class DA3_Streaming:
             chunk_b_e = point_map_loop_org.shape[0]
             chunk_b_len = chunk_b_range[1] - chunk_b_range[0]
 
-            chunk_a_rela_begin = chunk_a_range[0] - self.chunk_indices[chunk_idx_a][0]
+            chunk_a_rela_begin = (
+                chunk_a_range[0] - self.chunk_indices[chunk_idx_a][0]
+            )
             chunk_a_rela_end = chunk_a_rela_begin + chunk_a_len
-            chunk_b_rela_begin = chunk_b_range[0] - self.chunk_indices[chunk_idx_b][0]
+            chunk_b_rela_begin = (
+                chunk_b_range[0] - self.chunk_indices[chunk_idx_b][0]
+            )
             chunk_b_rela_end = chunk_b_rela_begin + chunk_b_len
 
             print("chunk_a align")
@@ -394,23 +571,33 @@ class DA3_Streaming:
             print(chunk_a_range)
             print(chunk_a_rela_begin, chunk_a_rela_end)
             chunk_data_a = np.load(
-                os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx_a}.npy"),
+                os.path.join(
+                    self.result_unaligned_dir, f"chunk_{chunk_idx_a}.npy"
+                ),
                 allow_pickle=True,
             ).item()
 
             point_map_a = depth_to_point_cloud_vectorized(
-                chunk_data_a.depth, chunk_data_a.intrinsics, chunk_data_a.extrinsics
+                chunk_data_a.depth,
+                chunk_data_a.intrinsics,
+                chunk_data_a.extrinsics,
             )
             point_map_a = point_map_a[chunk_a_rela_begin:chunk_a_rela_end]
             conf_a = chunk_data_a.conf[chunk_a_rela_begin:chunk_a_rela_end]
 
             if self.config["Model"]["align_method"] == "scale+se3":
-                chunk_a_depth = np.squeeze(chunk_data_a.depth[chunk_a_rela_begin:chunk_a_rela_end])
+                chunk_a_depth = np.squeeze(
+                    chunk_data_a.depth[chunk_a_rela_begin:chunk_a_rela_end]
+                )
                 chunk_a_depth_conf = np.squeeze(
                     chunk_data_a.conf[chunk_a_rela_begin:chunk_a_rela_end]
                 )
-                chunk_a_loop_depth = np.squeeze(item[1].depth[chunk_a_s:chunk_a_e])
-                chunk_a_loop_depth_conf = np.squeeze(item[1].conf[chunk_a_s:chunk_a_e])
+                chunk_a_loop_depth = np.squeeze(
+                    item[1].depth[chunk_a_s:chunk_a_e]
+                )
+                chunk_a_loop_depth_conf = np.squeeze(
+                    item[1].conf[chunk_a_s:chunk_a_e]
+                )
             else:
                 chunk_a_depth = None
                 chunk_a_loop_depth = None
@@ -436,23 +623,33 @@ class DA3_Streaming:
             print(chunk_b_range)
             print(chunk_b_rela_begin, chunk_b_rela_end)
             chunk_data_b = np.load(
-                os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx_b}.npy"),
+                os.path.join(
+                    self.result_unaligned_dir, f"chunk_{chunk_idx_b}.npy"
+                ),
                 allow_pickle=True,
             ).item()
 
             point_map_b = depth_to_point_cloud_vectorized(
-                chunk_data_b.depth, chunk_data_b.intrinsics, chunk_data_b.extrinsics
+                chunk_data_b.depth,
+                chunk_data_b.intrinsics,
+                chunk_data_b.extrinsics,
             )
             point_map_b = point_map_b[chunk_b_rela_begin:chunk_b_rela_end]
             conf_b = chunk_data_b.conf[chunk_b_rela_begin:chunk_b_rela_end]
 
             if self.config["Model"]["align_method"] == "scale+se3":
-                chunk_b_depth = np.squeeze(chunk_data_b.depth[chunk_b_rela_begin:chunk_b_rela_end])
+                chunk_b_depth = np.squeeze(
+                    chunk_data_b.depth[chunk_b_rela_begin:chunk_b_rela_end]
+                )
                 chunk_b_depth_conf = np.squeeze(
                     chunk_data_b.conf[chunk_b_rela_begin:chunk_b_rela_end]
                 )
-                chunk_b_loop_depth = np.squeeze(item[1].depth[chunk_b_s:chunk_b_e])
-                chunk_b_loop_depth_conf = np.squeeze(item[1].conf[chunk_b_s:chunk_b_e])
+                chunk_b_loop_depth = np.squeeze(
+                    item[1].depth[chunk_b_s:chunk_b_e]
+                )
+                chunk_b_loop_depth_conf = np.squeeze(
+                    item[1].conf[chunk_b_s:chunk_b_e]
+                )
             else:
                 chunk_b_depth = None
                 chunk_b_loop_depth = None
@@ -471,17 +668,24 @@ class DA3_Streaming:
             )
 
             print("a -> b SIM 3")
-            s_ab, R_ab, t_ab = compute_sim3_ab((s_a, R_a, t_a), (s_b, R_b, t_b))
+            s_ab, R_ab, t_ab = compute_sim3_ab(
+                (s_a, R_a, t_a), (s_b, R_b, t_b)
+            )
             print("Estimated Scale:", s_ab)
             print("Estimated Rotation:\n", R_ab)
             print("Estimated Translation:", t_ab)
 
-            loop_sim3_list.append((chunk_idx_a, chunk_idx_b, (s_ab, R_ab, t_ab)))
+            loop_sim3_list.append(
+                (chunk_idx_a, chunk_idx_b, (s_ab, R_ab, t_ab))
+            )
 
         return loop_sim3_list
 
     def plot_loop_closure(
-        self, input_abs_poses, optimized_abs_poses, save_name="sim3_opt_result.png"
+        self,
+        input_abs_poses,
+        optimized_abs_poses,
+        save_name="sim3_opt_result.png",
     ):
         def extract_xyz(pose_tensor):
             poses = pose_tensor.cpu().numpy()
@@ -520,7 +724,7 @@ class DA3_Streaming:
         plt.savefig(save_path, dpi=300, bbox_inches="tight")
         plt.close()
 
-    def process_long_sequence(self):
+    def process_long_sequence(self, infer_gs=False):
         if self.overlap >= self.chunk_size:
             raise ValueError(
                 f"[SETTING ERROR] Overlap ({self.overlap}) \
@@ -533,27 +737,35 @@ class DA3_Streaming:
             f"Processing {len(self.img_list)} images in {num_chunks} \
                 chunks of size {self.chunk_size} with {self.overlap} overlap"
         )
+        if infer_gs:
+            print("Gaussian splatting inference enabled")
 
         pre_predictions = None
         for chunk_idx in range(len(self.chunk_indices)):
             print(f"[Progress]: {chunk_idx}/{len(self.chunk_indices)}")
             cur_predictions = self.process_single_chunk(
-                self.chunk_indices[chunk_idx], chunk_idx=chunk_idx
+                self.chunk_indices[chunk_idx],
+                chunk_idx=chunk_idx,
+                infer_gs=infer_gs,
             )
             torch.cuda.empty_cache()
 
             if chunk_idx > 0:
                 print(
-                    f"Aligning {chunk_idx-1} and {chunk_idx} (Total {len(self.chunk_indices)-1})"
+                    f"Aligning {chunk_idx - 1} and {chunk_idx} (Total {len(self.chunk_indices) - 1})"
                 )
                 chunk_data1 = pre_predictions
                 chunk_data2 = cur_predictions
 
                 point_map1 = depth_to_point_cloud_vectorized(
-                    chunk_data1.depth, chunk_data1.intrinsics, chunk_data1.extrinsics
+                    chunk_data1.depth,
+                    chunk_data1.intrinsics,
+                    chunk_data1.extrinsics,
                 )
                 point_map2 = depth_to_point_cloud_vectorized(
-                    chunk_data2.depth, chunk_data2.intrinsics, chunk_data2.extrinsics
+                    chunk_data2.depth,
+                    chunk_data2.intrinsics,
+                    chunk_data2.extrinsics,
                 )
 
                 point_map1 = point_map1[-self.overlap :]
@@ -562,10 +774,18 @@ class DA3_Streaming:
                 conf2 = chunk_data2.conf[: self.overlap]
 
                 if self.config["Model"]["align_method"] == "scale+se3":
-                    chunk1_depth = np.squeeze(chunk_data1.depth[-self.overlap :])
-                    chunk2_depth = np.squeeze(chunk_data2.depth[: self.overlap])
-                    chunk1_depth_conf = np.squeeze(chunk_data1.conf[-self.overlap :])
-                    chunk2_depth_conf = np.squeeze(chunk_data2.conf[: self.overlap])
+                    chunk1_depth = np.squeeze(
+                        chunk_data1.depth[-self.overlap :]
+                    )
+                    chunk2_depth = np.squeeze(
+                        chunk_data2.depth[: self.overlap]
+                    )
+                    chunk1_depth_conf = np.squeeze(
+                        chunk_data1.conf[-self.overlap :]
+                    )
+                    chunk2_depth_conf = np.squeeze(
+                        chunk_data2.conf[: self.overlap]
+                    )
                 else:
                     chunk1_depth = None
                     chunk2_depth = None
@@ -609,35 +829,51 @@ class DA3_Streaming:
                 self.loop_predict_list.append((item, single_chunk_predictions))
                 print(item)
 
-            self.loop_sim3_list = self.get_loop_sim3_from_loop_predict(self.loop_predict_list)
+            self.loop_sim3_list = self.get_loop_sim3_from_loop_predict(
+                self.loop_predict_list
+            )
 
             input_abs_poses = self.loop_optimizer.sequential_to_absolute_poses(
                 self.sim3_list
             )  # just for plot
-            self.sim3_list = self.loop_optimizer.optimize(self.sim3_list, self.loop_sim3_list)
-            optimized_abs_poses = self.loop_optimizer.sequential_to_absolute_poses(
-                self.sim3_list
+            self.sim3_list = self.loop_optimizer.optimize(
+                self.sim3_list, self.loop_sim3_list
+            )
+            optimized_abs_poses = (
+                self.loop_optimizer.sequential_to_absolute_poses(
+                    self.sim3_list
+                )
             )  # just for plot
 
             self.plot_loop_closure(
-                input_abs_poses, optimized_abs_poses, save_name="sim3_opt_result.png"
+                input_abs_poses,
+                optimized_abs_poses,
+                save_name="sim3_opt_result.png",
             )
 
         print("Apply alignment")
         self.sim3_list = accumulate_sim3_transforms(self.sim3_list)
         for chunk_idx in range(len(self.chunk_indices) - 1):
-            print(f"Applying {chunk_idx+1} -> {chunk_idx} (Total {len(self.chunk_indices)-1})")
+            print(
+                f"Applying {chunk_idx + 1} -> {chunk_idx} (Total {len(self.chunk_indices) - 1})"
+            )
             s, R, t = self.sim3_list[chunk_idx]
 
             chunk_data = np.load(
-                os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx+1}.npy"),
+                os.path.join(
+                    self.result_unaligned_dir, f"chunk_{chunk_idx + 1}.npy"
+                ),
                 allow_pickle=True,
             ).item()
 
             aligned_chunk_data = {}
 
-            aligned_chunk_data["world_points"] = depth_to_point_cloud_optimized_torch(
-                chunk_data.depth, chunk_data.intrinsics, chunk_data.extrinsics
+            aligned_chunk_data["world_points"] = (
+                depth_to_point_cloud_optimized_torch(
+                    chunk_data.depth,
+                    chunk_data.intrinsics,
+                    chunk_data.extrinsics,
+                )
             )
             aligned_chunk_data["world_points"] = apply_sim3_direct_torch(
                 aligned_chunk_data["world_points"], s, R, t
@@ -646,14 +882,20 @@ class DA3_Streaming:
             aligned_chunk_data["conf"] = chunk_data.conf
             aligned_chunk_data["images"] = chunk_data.processed_images
 
-            aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx+1}.npy")
+            aligned_path = os.path.join(
+                self.result_aligned_dir, f"chunk_{chunk_idx + 1}.npy"
+            )
             np.save(aligned_path, aligned_chunk_data)
 
             if chunk_idx == 0:
                 chunk_data_first = np.load(
-                    os.path.join(self.result_unaligned_dir, "chunk_0.npy"), allow_pickle=True
+                    os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
+                    allow_pickle=True,
                 ).item()
-                np.save(os.path.join(self.result_aligned_dir, "chunk_0.npy"), chunk_data_first)
+                np.save(
+                    os.path.join(self.result_aligned_dir, "chunk_0.npy"),
+                    chunk_data_first,
+                )
                 points_first = depth_to_point_cloud_vectorized(
                     chunk_data_first.depth,
                     chunk_data_first.intrinsics,
@@ -668,33 +910,114 @@ class DA3_Streaming:
                     confs=confs_first,  # shape: (H, W)
                     output_path=ply_path_first,
                     conf_threshold=np.mean(confs_first)
-                    * self.config["Model"]["Pointcloud_Save"]["conf_threshold_coef"],
-                    sample_ratio=self.config["Model"]["Pointcloud_Save"]["sample_ratio"],
+                    * self.config["Model"]["Pointcloud_Save"][
+                        "conf_threshold_coef"
+                    ],
+                    sample_ratio=self.config["Model"]["Pointcloud_Save"][
+                        "sample_ratio"
+                    ],
                 )
                 if self.config["Model"]["save_depth_conf_result"]:
                     predictions = chunk_data_first
-                    self.save_depth_conf_result(predictions, 0, 1, np.eye(3), np.array([0, 0, 0]))
+                    self.save_depth_conf_result(
+                        predictions, 0, 1, np.eye(3), np.array([0, 0, 0])
+                    )
 
             points = aligned_chunk_data["world_points"].reshape(-1, 3)
-            colors = (aligned_chunk_data["images"].reshape(-1, 3)).astype(np.uint8)
+            colors = (aligned_chunk_data["images"].reshape(-1, 3)).astype(
+                np.uint8
+            )
             confs = aligned_chunk_data["conf"].reshape(-1)
-            ply_path = os.path.join(self.pcd_dir, f"{chunk_idx+1}_pcd.ply")
+            ply_path = os.path.join(self.pcd_dir, f"{chunk_idx + 1}_pcd.ply")
             save_confident_pointcloud_batch(
                 points=points,  # shape: (H, W, 3)
                 colors=colors,  # shape: (H, W, 3)
                 confs=confs,  # shape: (H, W)
                 output_path=ply_path,
                 conf_threshold=np.mean(confs)
-                * self.config["Model"]["Pointcloud_Save"]["conf_threshold_coef"],
-                sample_ratio=self.config["Model"]["Pointcloud_Save"]["sample_ratio"],
+                * self.config["Model"]["Pointcloud_Save"][
+                    "conf_threshold_coef"
+                ],
+                sample_ratio=self.config["Model"]["Pointcloud_Save"][
+                    "sample_ratio"
+                ],
             )
 
             if self.config["Model"]["save_depth_conf_result"]:
                 predictions = chunk_data
                 predictions.depth *= s
-                self.save_depth_conf_result(predictions, chunk_idx + 1, s, R, t)
+                self.save_depth_conf_result(
+                    predictions, chunk_idx + 1, s, R, t
+                )
 
         self.save_camera_poses()
+
+        # --- Merge per-chunk Gaussians with Sim3 transforms ---
+        if infer_gs:
+            print("Merging chunk Gaussians")
+            merged_parts = []
+            num_total_chunks = len(self.chunk_indices)
+
+            for chunk_idx in range(num_total_chunks):
+                gs_path = os.path.join(
+                    self.result_unaligned_dir,
+                    f"chunk_{chunk_idx}_gaussians.npz",
+                )
+                if not os.path.exists(gs_path):
+                    print(
+                        f"Warning: Gaussians not found for chunk {chunk_idx}"
+                    )
+                    continue
+
+                gs_data = dict(np.load(gs_path))
+
+                # Apply cumulative Sim3 for chunks > 0
+                if chunk_idx > 0 and len(self.sim3_list) >= chunk_idx:
+                    s_gs, R_gs, t_gs = self.sim3_list[chunk_idx - 1]
+                    gs_data = apply_sim3_to_gaussians(
+                        gs_data, s_gs, R_gs, t_gs
+                    )
+
+                # Extract non-overlapping frame range (same logic as save_depth_conf_result)
+                n_frames = (
+                    self.chunk_indices[chunk_idx][1]
+                    - self.chunk_indices[chunk_idx][0]
+                )
+                if num_total_chunks == 1:
+                    frame_start, frame_end = 0, n_frames
+                elif chunk_idx == 0:
+                    frame_start, frame_end = 0, n_frames - self.overlap_e
+                elif chunk_idx == num_total_chunks - 1:
+                    frame_start, frame_end = self.overlap_s, n_frames
+                else:
+                    frame_start, frame_end = (
+                        self.overlap_s,
+                        n_frames - self.overlap_e,
+                    )
+
+                gs_slice = {
+                    k: v[frame_start:frame_end] for k, v in gs_data.items()
+                }
+                merged_parts.append(gs_slice)
+                print(
+                    f"  Chunk {chunk_idx}: frames [{frame_start}:{frame_end}]"
+                )
+                del gs_data
+
+            if merged_parts:
+                merged = {
+                    k: np.concatenate([p[k] for p in merged_parts], axis=0)
+                    for k in merged_parts[0]
+                }
+                merged_path = os.path.join(
+                    self.gaussians_dir, "merged_gaussians.npz"
+                )
+                np.savez_compressed(merged_path, **merged)
+                total_frames = merged["means"].shape[0]
+                print(
+                    f"Merged Gaussians: {total_frames} frames -> {merged_path}"
+                )
+                del merged, merged_parts
 
         print("Done.")
 
@@ -712,8 +1035,7 @@ class DA3_Streaming:
         self.process_long_sequence()
 
     def save_camera_poses(self):
-        """
-        Save camera poses from all chunks to txt and ply files
+        """Save camera poses from all chunks to txt and ply files
         - txt file: Each line contains a 4x4 C2W matrix flattened into 16 numbers
         - ply file: Camera poses visualized as points with different colors for each chunk
         """
@@ -763,12 +1085,16 @@ class DA3_Streaming:
                 else chunk_range[1]
             )
 
-            for i, idx in enumerate(range(chunk_range[0] + self.overlap_s, chunk_range_end)):
+            for i, idx in enumerate(
+                range(chunk_range[0] + self.overlap_s, chunk_range_end)
+            ):
                 w2c = np.eye(4)
                 w2c[:3, :] = chunk_extrinsics[i + self.overlap_s]
                 c2w = np.linalg.inv(w2c)
 
-                transformed_c2w = S @ c2w  # Be aware of the left multiplication!
+                transformed_c2w = (
+                    S @ c2w
+                )  # Be aware of the left multiplication!
                 transformed_c2w[:3, :3] /= s  # Normalize rotation
 
                 all_poses[idx] = transformed_c2w
@@ -817,8 +1143,7 @@ class DA3_Streaming:
         print(f"Camera poses visualization saved to {ply_path}")
 
     def close(self):
-        """
-        Clean up temporary files and calculate reclaimed disk space.
+        """Clean up temporary files and calculate reclaimed disk space.
 
         This method deletes all temporary files generated during processing from three directories:
         - Unaligned results
@@ -856,7 +1181,7 @@ class DA3_Streaming:
                 os.remove(file_path)
         print("Deleting temp files done.")
 
-        print(f"Saved disk space: {total_space/1024/1024/1024:.4f} GiB")
+        print(f"Saved disk space: {total_space / 1024 / 1024 / 1024:.4f} GiB")
 
 
 def copy_file(src_path, dst_dir):
@@ -878,9 +1203,10 @@ def copy_file(src_path, dst_dir):
 
 
 if __name__ == "__main__":
-
     parser = argparse.ArgumentParser(description="DA3-Streaming")
-    parser.add_argument("--image_dir", type=str, required=True, help="Image path")
+    parser.add_argument(
+        "--image_dir", type=str, required=True, help="Image path"
+    )
     parser.add_argument(
         "--config",
         type=str,
@@ -888,7 +1214,13 @@ if __name__ == "__main__":
         default="./configs/base_config.yaml",
         help="Image path",
     )
-    parser.add_argument("--output_dir", type=str, required=False, default=None, help="Output path")
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        required=False,
+        default=None,
+        help="Output path",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -901,7 +1233,9 @@ if __name__ == "__main__":
     else:
         current_datetime = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
         exp_dir = "./exps"
-        save_dir = os.path.join(exp_dir, image_dir.replace("/", "_"), current_datetime)
+        save_dir = os.path.join(
+            exp_dir, image_dir.replace("/", "_"), current_datetime
+        )
 
     if not os.path.exists(save_dir):
         os.makedirs(save_dir)
