@@ -12,6 +12,7 @@ license = { text = "Apache-2.0" }
 authors = [{ name = "Your Name" }]
 
 dependencies = [
+    "addict>=2.4,<3",
     "pre-commit",
     "trimesh",
     "torch>=2",
@@ -19,7 +20,7 @@ dependencies = [
     "einops",
     "huggingface_hub",
     "imageio",
-    "numpy<2",
+    "numpy>=1.24,<3",
     "opencv-python",
     "xformers",
     "open3d",

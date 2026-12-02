@@ -1,0 +1,10 @@
+# Fork changes
+
+- Allow NumPy 2 for integration with the driving benchmark environment.
+- Load export dependencies only when their format is requested, so metric
+  depth inference does not require unrelated video or COLMAP libraries.
+- Declare the `addict` package used by the inference code.
+- Load pose alignment only when input camera extrinsics require it.
+
+These changes require numerical validation against the upstream inference
+path before benchmark results are accepted.
