@@ -5,6 +5,8 @@
   depth inference does not require unrelated video or COLMAP libraries.
 - Declare the `addict` package used by the inference code.
 - Load pose alignment only when input camera extrinsics require it.
+- Keep inference dependencies in the base install and provide optional export,
+  application and development dependencies through the `full` extra.
 - Preserve the example notebook's decoded content while normalizing a small
   number of embedded image characters as JSON escapes.
 

@@ -13,39 +13,22 @@ authors = [{ name = "Your Name" }]
 
 dependencies = [
     "addict>=2.4,<3",
-    "pre-commit",
-    "trimesh",
     "torch>=2",
     "torchvision",
     "einops",
     "huggingface_hub",
-    "imageio",
     "numpy>=1.24,<3",
     "opencv-python",
-    "xformers",
-    "open3d",
-    "fastapi",
-    "uvicorn",
-    "requests",
-    "typer",
     "pillow",
     "omegaconf",
-    "evo",
-    "e3nn",
-    "moviepy",
-    "plyfile",
-    "pillow_heif",
     "safetensors",
-    "uvicorn",
-    "moviepy==1.0.3",
-    "typer>=0.9.0",
-    "pycolmap",
 ]
 
 [project.optional-dependencies]
 app = ["gradio>=5", "pillow>=9.0"] # requires that python3>=3.10
+full = ["pre-commit", "trimesh", "imageio", "xformers", "open3d", "fastapi", "uvicorn", "requests", "typer>=0.9.0", "evo", "e3nn", "moviepy==1.0.3", "plyfile", "pillow_heif", "pycolmap"]
 gs = ["gsplat @ git+https://github.com/nerfstudio-project/gsplat.git@0b4dddf04cb687367602c01196913cde6a743d70"]
-all = ["depth-anything-3[app,gs]"]
+all = ["depth-anything-3[app,full,gs]"]
 
 
 [project.scripts]
